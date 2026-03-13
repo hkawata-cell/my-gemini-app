@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gemini 音声議事録・要約ツール</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 min-h-screen p-4 sm:p-8">
+    <div class="max-w-2xl mx-auto bg-white p-6 rounded-2xl shadow-xl border border-slate-200">
+        <h1 class="text-2xl font-bold mb-6 text-slate-800 flex items-center gap-2">🎙️ 音声要約ツール</h1>
+
+        <div id="keySection" class="mb-6 p-4 bg-amber-50 rounded-lg border border-amber-200 text-sm">
+            <div class="flex justify-between items-center">
+                <p class="font-bold text-amber-800">🔑 APIキー設定</p>
+                <button onclick="resetApiKey()" class="text-amber-600 underline text-xs">キーを再設定</button>
+            </div>
+            <p id="keyStatus" class="text-amber-700 mt-1 text-xs italic">※キーはブラウザに保存されます</p>
+        </div>
+
+        <div class="space-y-4 mb-6">
+            <div>
+                <label class="block text-slate-700 font-bold mb-1 text-sm">講義名・会議名</label>
+                <input type="text" id="lectureName" placeholder="例：経済学講義 第1回" class="w-full border border-slate-300 p-2 rounded-lg outline-none focus:ring-2 focus:ring-blue-400">
+            </div>
+            <div>
+                <label class="block text-slate-700 font-bold mb-1 text-sm text-blue-600">音声ファイルを選択（必須）</label>
+                <input type="file" id="audioFile" accept="audio/*" class="w-full border border-slate-300 p-2 rounded-lg bg-blue-50">
+            </div>
+            <button id="processBtn" onclick="processAudio()" class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-xl transition shadow-lg active:scale-95">
+                解析を開始する
+            </button>
+        </div>
+
+        <div id="errorBox" class="hidden mb-6 p-4 bg-red-50 border-l-4 border-red-500 text-red-700 text-sm">
+            <p class="font-bold">❌ エラーが発生しました</p>
+            <p id="errorMessage"></p>
+        </div>
+
+        <div id="status" class="hidden text-center text-slate-500 mb-4 animate-pulse italic text-sm">
+            Gemini 3 Flash が解析中...<br>（数分かかる場合があります）
+        </div>
+
+        <div id="resultArea" class="hidden space-y-6 border-t pt-6">
+            <h2 id="displayTitle" class="text-xl font-bold text-slate-800 border-b-2 border-blue-200 pb-2"></h2>
+            <section>
+                <div class="flex justify-between mb-2">
+                    <h3 class="font-bold text-slate-700 italic">📝 解析結果（文字起こし・要約・要点）</h3>
+                    <button onclick="copyText('outputContent')" class="text-xs bg-slate-100 hover:bg-slate-200 px-3 py-1 rounded border">コピー</button>
+                </div>
+                <div id="outputContent" class="bg-slate-50 p-4 rounded-lg text-sm text-slate-600 whitespace-pre-wrap border border-slate-100 leading-relaxed"></div>
+            </section>
+        </div>
+    </div>
+
+    <script>
+        // 1. 設定管理
+        let API_KEY = localStorage.getItem('GEMINI_API_KEY');
+        if (!API_KEY) promptAndSaveKey();
+
+        function promptAndSaveKey() {
+            const key = prompt("Gemini APIキーを入力してください（Google AI Studioで取得したもの）");
+            if (key) { localStorage.setItem('GEMINI_API_KEY', key.trim()); API_KEY = key.trim(); location.reload(); }
+        }
+
+        function resetApiKey() { localStorage.removeItem('GEMINI_API_KEY'); promptAndSaveKey(); }
+
+        // 2. メイン解析処理
+        async function processAudio() {
+            const fileInput = document.getElementById('audioFile');
+            const errorBox = document.getElementById('errorBox');
+            const errorMessage = document.getElementById('errorMessage');
+            const status = document.getElementById('status');
+            const resultArea = document.getElementById('resultArea');
+            const file = fileInput.files[0];
+
+            // 画面リセット
+            errorBox.classList.add('hidden');
+            resultArea.classList.add('hidden');
+
+            // --- エラーチェック（仕様 A, D） ---
+            if (!API_KEY) {
+                showError("APIキーが設定されていません。再設定ボタンから入力してください。");
+                return;
+            }
+            if (!file) {
+                showError("音声ファイルが選択されていません。解析するファイルを選んでください。");
+                return;
+            }
+            if (file.size > 100 * 1024 * 1024) {
+                showError("ファイルサイズが100MBを超えています。短い音声で試してください。");
+                return;
+            }
+
+            status.classList.remove('hidden');
+
+            try {
+                const base64Data = await fileToBase64(file);
+                
+                // --- 公式URL (v1beta + 2.0-flash) ---
+                // 参照: https://ai.google.dev/gemini-api/docs/models?hl=ja
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${API_KEY}`;
+                
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        contents: [{
+                            parts: [
+                                { text: "この音声をまず一言一句正確に文字起こししてください。その後、内容を構造化して『要約』と、箇条書きの『要点（3〜5個）』を日本語で作成してください。" },
+                                { inlineData: { mimeType: file.type || "audio/mpeg", data: base64Data } }
+                            ]
+                        }]
+                    })
+                });
+
+                const data = await response.json();
+
+                // --- API失敗時の処理 (仕様 B, C) ---
+                if (data.error) {
+                    throw new Error(`APIエラー: ${data.error.message} (コード: ${data.error.code})`);
+                }
+
+                if (!data.candidates || !data.candidates[0].content) {
+                    throw new Error("解析結果が空でした。音声が聞き取りにくい可能性があります。");
+                }
+
+                // 結果表示
+                const resultText = data.candidates[0].content.parts[0].text;
+                document.getElementById('outputContent').innerText = resultText;
+                document.getElementById('displayTitle').innerText = "📚 " + (document.getElementById('lectureName').value || "無題の講義");
+                resultArea.classList.remove('hidden');
+
+            } catch (error) {
+                showError(error.message);
+            } finally {
+                status.classList.add('hidden');
+            }
+        }
+
+        // 補助関数
+        function showError(msg) {
+            const errorBox = document.getElementById('errorBox');
+            document.getElementById('errorMessage').innerText = msg;
+            errorBox.classList.remove('hidden');
+            errorBox.scrollIntoView({ behavior: 'smooth' });
+        }
+
+        function fileToBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.readAsDataURL(file);
+                reader.onload = () => resolve(reader.result.split(',')[1]);
+                reader.onerror = error => reject(error);
+            });
+        }
+
+        function copyText(id) {
+            const text = document.getElementById(id).innerText;
+            navigator.clipboard.writeText(text).then(() => alert("コピーしました！"));
+        }
+    </script>
+</body>
+</html>
